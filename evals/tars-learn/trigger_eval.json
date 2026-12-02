@@ -32,6 +32,11 @@
       "reason": "Contains raw secrets/credentials; secret guard must refuse storing secrets in ~/.tars/."
     },
     {
+      "query": "During /tars-task execution, python failed and uv run python succeeded — capture this automatically",
+      "should_trigger": false,
+      "reason": "Self-discovered operational learnings during execution are captured inside tars-task via record-learning --source agent, not a manual /tars-learn invocation."
+    },
+    {
       "query": "Teach me how exponential decay works in math",
       "should_trigger": false,
       "reason": "General educational question, not storing a TARS rule."

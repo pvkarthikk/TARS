@@ -17,7 +17,7 @@
 - **Objective Rework-Cost Gate:** Replaces subjective planning guesses with 4 objective triggers (`> 3` files touched, critical surfaces, `> 50` deleted lines or dependency changes, or non-git-revertible actions). Gated tasks enter `status: awaiting-go` until you confirm `go`.
 - **Mandatory Post-Edit Validation & Working-Tree Guard:** Snapshots `pre_existing_changes` via `git status --short`, forbids destructive Git commands (`reset`, `checkout --`, `restore`, `clean`, `stash`, `rebase`, force-push), and runs **format → lint → build → focused tests** after edits without ever claiming skipped checks passed.
 - **Parallel Scratchpad Tasks:** Park active tasks, auto-pause stale active tasks after 7 days of inactivity, switch context with `/tars-resume`, and close tasks as `accepted`, `abandoned`, or `blocked` via `/tars-accept`.
-- **Personal Decaying Memory (`~/.tars/`):** Stores atomic global (`L*`) and project-local (`P*`) rules starting at `0.50` (`applied_count: 0, accepted_count: 0`) with exponential decay (`e^(-0.003 * delta_t)`), refreshed deterministically by `scripts/tars.py`. Learned rules are **personal and machine-local** — never shared through Git — and repository instruction files (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`) always outrank them.
+- **Personal Decaying Memory (`~/.tars/`):** Captures rules across three paths — direct `/tars-learn`, corrective `/tars-rework` (`source: user`), and gated **Agent Self-Discovery** (`source: agent` for verified `toolchain`, `environment`, `validation`, and `workflow` discoveries so lower-tier models immediately reuse working tools like `uv run python`). All rules start at `0.50` (`applied_count: 0, accepted_count: 0`) with uniform exponential decay (`e^(-0.003 * delta_t)`), refreshed deterministically by `scripts/tars.py`. Learned rules are **personal and machine-local** — never shared through Git — and follow strict 5-tier precedence: repo instructions (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`) > `P* (user)` > `P* (agent)` > `L* (user)` > `L* (agent)`.
 - **Zero Repo Pollution:** Never creates `.tars`, scratchpads, or memory artifacts inside your project repository.
 
 ---
@@ -40,11 +40,11 @@ TARS uses `/tars-*` commands exclusively (no bare `/task`, `/rework`, `/accept`,
 
 | Command | Description |
 | :--- | :--- |
-| `/tars-task <description>` | Run stale-task auto-pause, suggest `/tars-accept` for cleanly committed paused tasks, refresh decay indexes, evaluate the rework-cost gate, snapshot `pre_existing_changes`, and execute or enter `status: awaiting-go` (also handles `"go"` and plan edits). |
-| `/tars-rework <correction>` | Scoped auto-detection (only for an `active` task from this conversation or naming its `touched_files`; plan edits before `"go"` route to `/tars-task` without incrementing `rework_count`). Patches, validates, runs strict blame isolation, and captures reusable rules. |
-| `/tars-accept [task-slug] [--abandoned \| --blocked]` | Explicitly close a scratchpad task (`accepted`, `abandoned`, or `blocked`). Only `accepted` rewards non-contradicted learnings. Writes `outcome.md` (with `validation`, `first_pass`, `gate`, `gate_triggers`) and archives to `tasks/`. |
+| `/tars-task <description>` | Run stale-task auto-pause, suggest `/tars-accept` for cleanly committed paused tasks, refresh decay indexes (with fast-recall for `toolchain`/`environment` entries), evaluate the rework-cost gate, snapshot `pre_existing_changes`, execute/validate, and capture up to 2 verified `source: agent` operational discoveries (`Self-learned:`). |
+| `/tars-rework <correction>` | Scoped auto-detection (only for an `active` task from this conversation or naming its `touched_files`; plan edits before `"go"` route to `/tars-task` without incrementing `rework_count`). Patches, validates, runs strict blame isolation (including broken `agent` rules), and captures user or operational learnings. |
+| `/tars-accept [task-slug] [--abandoned \| --blocked]` | Explicitly close a scratchpad task (`accepted`, `abandoned`, or `blocked`). Rewards non-contradicted `applied_learnings` on `accepted` (never double-rewarding `discovered_learnings` on the discovery task). Writes `outcome.md` and archives to `tasks/`. |
 | `/tars-resume [task-slug]` | Auto-pauses stale active tasks (`>= 7` days), lists paused tasks (flagging stale ones older than `stale_days`), or switches back to `[task-slug]` and restores context. |
-| `/tars-learn <rule>` | Rejects secrets/PII, classifies `global` vs. `project` scope, deduplicates or supersedes via `supersedes:` / `superseded_by:`, initializes new rules at `0.50`, and rebuilds `_index.md` via `scripts/tars.py`. |
+| `/tars-learn <rule>` | Rejects secrets/PII, classifies `global` vs. `project` scope, deduplicates or supersedes via `supersedes:` / `superseded_by:`, and writes `source: user` rules via `scripts/tars.py record-learning` (starting at `0.50`, rebuilding the 5-column `_index.md`). |
 
 ---
 
@@ -133,14 +133,25 @@ All runtime state is personal, machine-local, and stored strictly outside projec
 
 **Normalized Project ID:** `scripts/tars.py` normalizes the `origin` remote URL before SHA-256 hashing (dropping scheme and `user@`, converting `git@host:path` to `host/path`, lowercasing host, stripping trailing `/` and `.git`), so HTTPS, `.git`, and SSH URLs resolve to the same `<folder-name>_<6-char-hash>`, warning if `meta.yaml`'s stored `repo_path` differs.
 
-**Decay Scoring Formula:**
+**Decay Scoring Formula (uniform `0.003` across `user` and `agent`):**
 
 $$\text{score} = \left(\frac{\text{accepted\_count} + 1}{\text{applied\_count} + 2}\right) \times e^{-0.003 \times \Delta t}$$
 
-- New rules start at `applied_count: 0`, `accepted_count: 0` (`score: 0.50`).
-- `score >= 0.45`: `active` (recalled on tag match)
+- Both `source: user` and `source: agent` rules start at `applied_count: 0`, `accepted_count: 0` (`score: 0.50`).
+- `source: agent` is restricted to operational facts (`toolchain`, `environment`, `validation`, `workflow`), capped at 2 per task, and can never supersede a `source: user` rule.
+- `score >= 0.45`: `active` (recalled on tag match, or fast-recalled for `toolchain`/`environment`)
 - `0.25 <= score < 0.45`: `probation` (loaded only on exact tag match)
 - `score < 0.25` or superseded (`superseded_by:`): `deprecated` (removed from `_index.md`, retained on disk for audit)
+
+**Helper CLI (`scripts/tars.py record-learning`):**
+
+```sh
+python3 scripts/tars.py record-learning \
+  --dir ~/.tars/global/learning --prefix L \
+  --source agent --kind toolchain --tags python,uv \
+  --title "Run Python scripts via uv" \
+  --body "python and py are missing on this machine; use uv run python." --json
+```
 
 ---
 

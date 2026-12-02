@@ -53,24 +53,18 @@ If neither condition holds (for example, an older active task from another sessi
 
 Inspect every ID in `applied_learnings` in `task.md`:
 
-- **Strict Blame Rule:** Penalize a rule **ONLY** if the user's correction **explicitly contradicts** that rule's text. Never penalize for unrelated LLM logic bugs, missed edge cases, or one-off requirement changes.
+- **Strict Blame Rule:** Penalize a rule **ONLY** if the user's correction **explicitly contradicts** that rule's text, **OR** if a recalled `source: agent` operational rule failed at runtime during this task. Never penalize `user` rules for unrelated LLM logic bugs, missed edge cases, or one-off requirement changes.
 
-For each explicitly contradicted rule:
+For each contradicted or broken rule:
 1. Add its ID (if missing) to `contradicted_learnings` in `task.md`.
-2. Increment `applied_count` (+1) and `rework_count` (+1) (leave `accepted_count` unchanged), set `last_used` to today (`YYYY-MM-DD`), and calculate the new score & status:
-   ```bash
-   python3 <plugin-root>/scripts/tars.py score --applied <new_applied> --accepted <accepted> --last-used <YYYY-MM-DD> --json
-   ```
-3. Write updated `applied_count`, `rework_count`, `last_used`, `score`, and `status` to that rule file, then rebuild its scope's `_index.md`:
-   ```bash
-   python3 <plugin-root>/scripts/tars.py rebuild-index --dir "<learning-dir>" --write --json
-   ```
+2. Either penalize it (`applied_count` +1, `rework_count` +1, `accepted_count` unchanged, `last_used` today) via `scripts/tars.py score` + `rebuild-index --write`, **or** (for a broken `source: agent` rule whose verified replacement succeeded) supersede it via `scripts/tars.py record-learning --source agent --supersedes <OLD_ID>` (never supersede a `source: user` rule with `--source agent`).
 
 ---
 
 ## Step 4: Capture Reusable Learning (If Applicable)
 
-If the correction expresses a reusable preference, convention, or architectural rule (and contains no secrets), invoke **`tars-learn`** to store or supersede the rule, and summarize what was learned in 1 line.
+- If the correction expresses a reusable user preference, convention, or architectural rule (and contains no secrets), invoke **`tars-learn`** (`--source user`) to store or supersede it, and summarize what was learned in 1 line.
+- If fixing the issue uncovered and verified a new operational fallback (`toolchain`, `environment`, `validation`, or `workflow` passing all 4 capture gates in `tars-task`), record it via `scripts/tars.py record-learning --source agent`, add its ID to `discovered_learnings` in `task.md`, and emit `Self-learned: <ID> (<scope>, <kind>) — <summary>`.
 
 ---
 

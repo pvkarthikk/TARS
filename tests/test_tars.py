@@ -227,16 +227,174 @@ class IndexAndScratchpadTests(unittest.TestCase):
             )
             res = tars.rebuild_index(ldir, today="2026-11-26", write=True)
             self.assertEqual([e["id"] for e in res["entries"]], ["P002", "P001"])
+            self.assertEqual(res["entries"][0]["source"], "user")
+            self.assertEqual(res["entries"][0]["kind"], "preference")
             self.assertIn("P001_alpha.md", res["updated_files"])
 
             idx_text = (ldir / "_index.md").read_text(encoding="utf-8")
-            self.assertIn("P002 | 0.75 | [git] | Beta rule", idx_text)
-            self.assertIn("P001 | 0.44 | [python] | Alpha rule", idx_text)
+            self.assertIn("P002 | 0.75 | user | [git] | Beta rule", idx_text)
+            self.assertIn("P001 | 0.44 | user | [python] | Alpha rule", idx_text)
             self.assertNotIn("P003", idx_text)
             # Superseded file stays on disk and remains deprecated
             fm_sup, _ = tars.parse_frontmatter(sup.read_text(encoding="utf-8"))
             self.assertEqual(fm_sup["status"], "deprecated")
             self.assertEqual(fm_sup["superseded_by"], "P002")
+
+    def test_record_learning_agent_and_user_and_uniform_decay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "global" / "learning"
+            pdir = Path(tmp) / "projects" / "demo_123456" / "learning"
+
+            agent_res = tars.record_learning(
+                gdir,
+                "L",
+                "Run Python scripts via uv on this machine",
+                "python and py are not installed; use uv run python instead.",
+                tags="python,uv",
+                source="agent",
+                kind="toolchain",
+                today="2026-11-01",
+            )
+            self.assertEqual(agent_res["id"], "L001")
+            self.assertEqual(agent_res["scope"], "global")
+            self.assertEqual(agent_res["source"], "agent")
+            self.assertEqual(agent_res["kind"], "toolchain")
+            self.assertEqual(agent_res["score"], 0.50)
+            self.assertEqual(agent_res["status"], "active")
+            self.assertIn("toolchain", agent_res["tags"])
+            g_idx = (gdir / "_index.md").read_text(encoding="utf-8")
+            self.assertIn(
+                "L001 | 0.50 | agent | [python, uv, toolchain] | Run Python scripts via uv on this machine",
+                g_idx,
+            )
+
+            user_res = tars.record_learning(
+                pdir,
+                "P",
+                "Prefer explicit error tuples",
+                "Return explicit error tuples from service helpers.",
+                tags=["python", "architecture"],
+                source="user",
+                kind="preference",
+                today="2026-11-01",
+            )
+            self.assertEqual(user_res["id"], "P001")
+            self.assertEqual(user_res["source"], "user")
+            p_idx = (pdir / "_index.md").read_text(encoding="utf-8")
+            self.assertIn(
+                "P001 | 0.50 | user | [python, architecture] | Prefer explicit error tuples",
+                p_idx,
+            )
+
+            # Uniform 0.003 decay on both agent and user rules after 40 days -> 0.44 probation
+            g_decayed = tars.rebuild_index(gdir, today="2026-12-11", write=True)
+            p_decayed = tars.rebuild_index(pdir, today="2026-12-11", write=True)
+            self.assertEqual(g_decayed["entries"][0]["score"], 0.44)
+            self.assertEqual(g_decayed["entries"][0]["status"], "probation")
+            self.assertEqual(p_decayed["entries"][0]["score"], 0.44)
+            self.assertEqual(p_decayed["entries"][0]["status"], "probation")
+
+    def test_record_learning_guards_secrets_kinds_and_superseding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ldir = Path(tmp) / "global" / "learning"
+
+            secret_samples = [
+                ("Use OpenAI key", "Set sk-live-abcdef1234567890 in env"),
+                ("GitHub token", "Use ghp_1234567890abcdef1234567890 for auth"),
+                ("AWS key", "AKIAIOSFODNN7EXAMPLE is active"),
+                ("Private key", "-----BEGIN RSA PRIVATE KEY-----"),
+                ("DB password", "Connect with password=hunter2"),
+            ]
+            for title, body in secret_samples:
+                with self.assertRaises(ValueError):
+                    tars.record_learning(
+                        ldir, "L", title, body, tags="security", source="user", kind="workflow"
+                    )
+
+            with self.assertRaises(ValueError):
+                tars.record_learning(
+                    ldir,
+                    "L",
+                    "Use tabs not spaces",
+                    "Format Python with tabs.",
+                    tags="python",
+                    source="agent",
+                    kind="preference",
+                )
+
+            # Create L001 (agent) and L002 (user)
+            tars.record_learning(
+                ldir,
+                "L",
+                "Run tests with py -3",
+                "Use py -3 -m unittest.",
+                tags="python",
+                source="agent",
+                kind="toolchain",
+                today="2026-11-26",
+            )
+            tars.record_learning(
+                ldir,
+                "L",
+                "Always run pytest -q",
+                "Prefer pytest -q for all repos.",
+                tags="python",
+                source="user",
+                kind="workflow",
+                today="2026-11-26",
+            )
+
+            # Agent cannot supersede user rule L002
+            with self.assertRaises(ValueError):
+                tars.record_learning(
+                    ldir,
+                    "L",
+                    "Use uv run unittest instead",
+                    "Use uv run python -m unittest.",
+                    tags="python",
+                    source="agent",
+                    kind="toolchain",
+                    supersedes="L002",
+                    today="2026-11-26",
+                )
+
+            # Agent can supersede agent rule L001 -> L003
+            rep = tars.record_learning(
+                ldir,
+                "L",
+                "Use uv run python for Python scripts",
+                "py -3 failed; uv run python succeeded.",
+                tags="python,uv",
+                source="agent",
+                kind="toolchain",
+                supersedes="L001",
+                today="2026-11-26",
+            )
+            self.assertEqual(rep["id"], "L003")
+            l001_fm, _ = tars.parse_frontmatter(
+                (ldir / "L001_run-tests-with-py-3.md").read_text(encoding="utf-8")
+            )
+            self.assertEqual(l001_fm["status"], "deprecated")
+            self.assertEqual(l001_fm["superseded_by"], "L003")
+
+            # User can supersede agent rule L003 -> L004
+            urep = tars.record_learning(
+                ldir,
+                "L",
+                "Use system python3.12",
+                "Use python3.12 directly.",
+                tags="python",
+                source="user",
+                kind="toolchain",
+                supersedes="L003",
+                today="2026-11-26",
+            )
+            self.assertEqual(urep["id"], "L004")
+            l003_fm, _ = tars.parse_frontmatter(
+                (ldir / rep["file"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(l003_fm["status"], "deprecated")
+            self.assertEqual(l003_fm["superseded_by"], "L004")
 
     def test_inspect_scratchpad_auto_pauses_and_flags_stale(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -297,6 +455,61 @@ class CliTests(unittest.TestCase):
         proj_data = json.loads(proj_proc.stdout)
         self.assertEqual(proj_data["normalized_remote"], "github.com/pvkarthikk/TARS")
         self.assertRegex(proj_data["project_id"], r"^tars_[0-9a-f]{6}$")
+
+    def test_cli_record_learning_success_and_secret_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ldir = Path(tmp) / "global" / "learning"
+            proc = self._run_cli(
+                "record-learning",
+                "--dir",
+                str(ldir),
+                "--prefix",
+                "L",
+                "--source",
+                "agent",
+                "--kind",
+                "toolchain",
+                "--tags",
+                "python,uv",
+                "--title",
+                "Use uv run python",
+                "--body",
+                "python and py failed; uv run python succeeded.",
+                "--today",
+                "2026-12-02",
+                "--json",
+            )
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["id"], "L001")
+            self.assertEqual(data["source"], "agent")
+            self.assertEqual(data["score"], 0.50)
+
+            bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "tars.py"),
+                    "record-learning",
+                    "--dir",
+                    str(ldir),
+                    "--prefix",
+                    "L",
+                    "--source",
+                    "user",
+                    "--kind",
+                    "workflow",
+                    "--tags",
+                    "auth",
+                    "--title",
+                    "Token",
+                    "--body",
+                    "Use token ghp_1234567890abcdef1234567890",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("ERROR:", bad.stderr)
 
 
 class PluginStructuralInvariantTests(unittest.TestCase):

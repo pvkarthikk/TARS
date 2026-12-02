@@ -31,7 +31,7 @@ Explicitly close a scratchpad task (`accepted`, `abandoned`, or `blocked`), writ
 ## Step 2: Update Learnings (Accepted Only)
 
 - **If `status == accepted`:**
-  1. `rewarded_learnings` = IDs in `applied_learnings` not in `contradicted_learnings`.
+  1. `rewarded_learnings` = IDs in `applied_learnings` not in `contradicted_learnings`. **Do NOT reward `discovered_learnings` on the discovery task itself** (they start at `0.50` and earn `accepted_count` only when recalled in `applied_learnings` on later tasks).
   2. For each rewarded ID (in `~/.tars/global/learning/` for `L*` or `$PROJECT_DIR/learning/` for `P*`):
      - Increment `applied_count` (+1) and `accepted_count` (+1), and set `last_used` to today (`YYYY-MM-DD`).
   3. Rebuild each affected scope's index (refreshing decay across all rules in that scope):
@@ -65,6 +65,7 @@ base_commit: <base-sha>
 end_commit: <head-sha>
 touched_files: []
 rewarded_learnings: []
+discovered_learnings: []
 contradicted_learnings: []
 close_reason: null
 ---

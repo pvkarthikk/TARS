@@ -20,10 +20,35 @@ DEFAULT_STALE_DAYS = 7
 ACTIVE_THRESHOLD = 0.45
 PROBATION_THRESHOLD = 0.25
 
+VALID_SOURCES = ("user", "agent")
+VALID_KINDS = ("toolchain", "environment", "validation", "workflow", "preference")
+AGENT_ALLOWED_KINDS = ("toolchain", "environment", "validation", "workflow")
+
 _SCP_RE = re.compile(r"^(?:(?P<user>[^@:/\\]+)@)?(?P<host>[^:/\\]+):(?P<path>.+)$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 _LEARNING_ID_RE = re.compile(r"^([A-Z])(\d+)(?:_.*)?\.md$")
+_SECRET_PATTERNS = (
+    re.compile(r"\bsk-(?:live|test|proj)?-?[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(
+        r"(?i)\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*['\"]?[^\s'\"]{4,}"
+    ),
+    re.compile(r"https?://[^/\s:@]+:[^/\s@]+@"),
+)
+
+
+def contains_secret(text: str) -> bool:
+    """Return True if text appears to contain an API key, token, private key, or password."""
+    return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:48].strip("-")
+    return slug or "rule"
 
 
 def _parse_date(value: str | _dt.date | None) -> _dt.date:
@@ -441,11 +466,15 @@ def rebuild_index(
             if result["status"] in ("active", "probation"):
                 tags_raw = fm.get("tags", [])
                 tags = tags_raw if isinstance(tags_raw, list) else [str(tags_raw)]
+                source = str(fm.get("source") or "user").lower()
+                kind = str(fm.get("kind") or "preference").lower()
                 entries.append(
                     {
                         "id": rule_id,
                         "score": result["score"],
                         "status": result["status"],
+                        "source": source,
+                        "kind": kind,
                         "tags": [str(t) for t in tags],
                         "summary": _extract_summary(body, rule_id),
                         "file": file_path.name,
@@ -455,12 +484,12 @@ def rebuild_index(
     entries.sort(key=lambda item: (-item["score"], item["id"]))
     index_lines = [
         f"# {title}",
-        "<!-- Format: ID | score | tags | one-line summary -->",
+        "<!-- Format: ID | score | source | tags | one-line summary -->",
     ]
     for item in entries:
         tags_str = "[" + ", ".join(item["tags"]) + "]"
         index_lines.append(
-            f"{item['id']} | {item['score']:.2f} | {tags_str} | {item['summary']}"
+            f"{item['id']} | {item['score']:.2f} | {item['source']} | {tags_str} | {item['summary']}"
         )
     index_content = "\n".join(index_lines) + "\n"
 
@@ -477,6 +506,144 @@ def rebuild_index(
         "entries": entries,
         "updated_files": updated_files,
         "written": write,
+    }
+
+
+def _find_learning_file(dir_path: Path, rule_id: str) -> Path | None:
+    if not dir_path.is_dir():
+        return None
+    target = rule_id.strip().upper()
+    for p in sorted(dir_path.iterdir()):
+        if not p.is_file() or p.suffix != ".md" or p.name == "_index.md":
+            continue
+        stem_id = p.stem.split("_", 1)[0].upper()
+        if stem_id == target:
+            return p
+    return None
+
+
+def _normalize_tags(tags: list[str] | str, source: str, kind: str) -> list[str]:
+    raw_list = tags.split(",") if isinstance(tags, str) else list(tags)
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in raw_list:
+        tag = str(item).strip().lower()
+        if tag and tag not in seen:
+            seen.add(tag)
+            cleaned.append(tag)
+    if source == "agent" and kind not in seen:
+        cleaned.append(kind)
+    return cleaned
+
+
+def record_learning(
+    learning_dir: str | Path,
+    prefix: str,
+    title: str,
+    body: str,
+    tags: list[str] | str,
+    source: str = "user",
+    kind: str = "preference",
+    scope: str | None = None,
+    supersedes: str | None = None,
+    today: str | _dt.date | None = None,
+    decay_lambda: float = DEFAULT_DECAY_LAMBDA,
+) -> dict[str, Any]:
+    """Validate, write, optionally supersede, and index a TARS learning rule."""
+    clean_source = source.strip().lower()
+    clean_kind = kind.strip().lower()
+    if clean_source not in VALID_SOURCES:
+        raise ValueError(f"Invalid source {source!r}; expected one of {VALID_SOURCES}.")
+    if clean_kind not in VALID_KINDS:
+        raise ValueError(f"Invalid kind {kind!r}; expected one of {VALID_KINDS}.")
+    if clean_source == "agent" and clean_kind not in AGENT_ALLOWED_KINDS:
+        raise ValueError(
+            f"Agent-discovered learnings cannot have kind={clean_kind!r}; "
+            f"allowed: {AGENT_ALLOWED_KINDS}."
+        )
+
+    clean_title = title.strip()
+    clean_body = body.strip()
+    if not clean_title or not clean_body:
+        raise ValueError("Learning title and body must be non-empty.")
+    if contains_secret(f"{clean_title}\n{clean_body}"):
+        raise ValueError("Refused to store potential secret or credential in learning.")
+
+    dir_path = Path(learning_dir)
+    old_file: Path | None = None
+    clean_supersedes = supersedes.strip().upper() if supersedes else None
+    if clean_supersedes:
+        old_file = _find_learning_file(dir_path, clean_supersedes)
+        if old_file is None:
+            raise ValueError(
+                f"Cannot supersede unknown rule {clean_supersedes!r} in {dir_path}."
+            )
+        old_fm, _ = parse_frontmatter(old_file.read_text(encoding="utf-8"))
+        old_source = str(old_fm.get("source") or "user").lower()
+        if clean_source == "agent" and old_source == "user":
+            raise ValueError(
+                f"Agent-discovered learning cannot supersede user rule {clean_supersedes!r}."
+            )
+
+    clean_prefix = prefix.strip().upper()
+    clean_scope = (
+        scope.strip().lower()
+        if scope
+        else ("global" if clean_prefix == "L" else "project")
+    )
+    today_dt = _parse_date(today)
+    today_iso = today_dt.isoformat()
+    norm_tags = _normalize_tags(tags, clean_source, clean_kind)
+    rule_id = next_learning_id(dir_path, clean_prefix)
+    filename = f"{rule_id}_{_slugify(clean_title)}.md"
+
+    dir_path.mkdir(parents=True, exist_ok=True)
+    file_path = dir_path / filename
+    supersedes_val = clean_supersedes if clean_supersedes else "null"
+    tags_val = "[" + ", ".join(norm_tags) + "]"
+    content = (
+        f"---\n"
+        f"id: {rule_id}\n"
+        f"scope: {clean_scope}\n"
+        f"source: {clean_source}\n"
+        f"kind: {clean_kind}\n"
+        f"tags: {tags_val}\n"
+        f"status: active\n"
+        f"created: {today_iso}\n"
+        f"last_used: {today_iso}\n"
+        f"applied_count: 0\n"
+        f"accepted_count: 0\n"
+        f"rework_count: 0\n"
+        f"score: 0.50\n"
+        f"supersedes: {supersedes_val}\n"
+        f"---\n"
+        f"# {clean_title}\n"
+        f"{clean_body}\n"
+    )
+    file_path.write_text(content, encoding="utf-8")
+
+    if old_file is not None:
+        old_raw = old_file.read_text(encoding="utf-8")
+        old_updated = update_frontmatter_fields(
+            old_raw, {"status": "deprecated", "superseded_by": rule_id}
+        )
+        old_file.write_text(old_updated, encoding="utf-8")
+
+    index_res = rebuild_index(
+        dir_path, today=today_dt, write=True, decay_lambda=decay_lambda
+    )
+    return {
+        "id": rule_id,
+        "file": filename,
+        "path": _canonical_fs_path(file_path),
+        "scope": clean_scope,
+        "source": clean_source,
+        "kind": clean_kind,
+        "tags": norm_tags,
+        "score": 0.50,
+        "status": "active",
+        "supersedes": clean_supersedes,
+        "index": index_res,
     }
 
 
@@ -611,6 +778,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--today", default=None, help="Reference date (YYYY-MM-DD).")
     p_stat.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    p_rec = sub.add_parser("record-learning", help="Validate, write, and index a learning rule.")
+    p_rec.add_argument("--dir", required=True, help="Learning directory path.")
+    p_rec.add_argument("--prefix", required=True, choices=["L", "P", "l", "p"], help="ID prefix.")
+    p_rec.add_argument("--title", required=True, help="Concise rule title.")
+    p_rec.add_argument("--body", required=True, help="Actionable 1-3 sentence rule body.")
+    p_rec.add_argument("--tags", required=True, help="Comma-separated tag list.")
+    p_rec.add_argument("--source", default="user", choices=list(VALID_SOURCES))
+    p_rec.add_argument("--kind", default="preference", choices=list(VALID_KINDS))
+    p_rec.add_argument("--scope", default=None, choices=["global", "project"])
+    p_rec.add_argument("--supersedes", default=None, help="Existing rule ID replaced by this rule.")
+    p_rec.add_argument("--today", default=None, help="Reference date (YYYY-MM-DD).")
+    p_rec.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     return parser
 
 
@@ -677,6 +857,29 @@ def main(argv: list[str] | None = None) -> int:
                 f"active={res['active_task']} awaiting_go={res['awaiting_go_task']} "
                 f"paused={len(res['paused_tasks'])} auto_paused={len(res['auto_paused'])}"
             )
+        return 0
+
+    if args.command == "record-learning":
+        try:
+            res = record_learning(
+                learning_dir=args.dir,
+                prefix=args.prefix,
+                title=args.title,
+                body=args.body,
+                tags=args.tags,
+                source=args.source,
+                kind=args.kind,
+                scope=args.scope,
+                supersedes=args.supersedes,
+                today=args.today,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"{res['id']} ({res['scope']}, {res['source']}, {res['kind']}) -> {res['file']}")
         return 0
 
     return 1
