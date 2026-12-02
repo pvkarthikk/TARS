@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.3.0). Defaults to v<version> from plugin.json.'
+        required: false
+        type: string
+      draft:
+        description: 'Create as a draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Validate, Package & Release
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tars
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: tars
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VERSION="$(python3 -c 'import json; print(json.load(open("plugin.json", encoding="utf-8"))["version"])')"
+            TAG="v${VERSION}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag '$TAG'. Expected semver tag like v0.3.0." >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Checking out existing tag ${TAG}..."
+            git checkout --detach "refs/tags/${TAG}"
+          fi
+
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} (version: ${VERSION}, prerelease: ${PRERELEASE})"
+
+      - name: Verify manifest versions match tag
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          tag = os.environ["RELEASE_TAG"]
+          expected = os.environ["EXPECTED_VERSION"]
+
+          root_v = json.load(open("plugin.json", encoding="utf-8"))["version"]
+          claude_v = json.load(open(".claude-plugin/plugin.json", encoding="utf-8"))["version"]
+          market_v = json.load(open(".claude-plugin/marketplace.json", encoding="utf-8"))["plugins"][0]["version"]
+
+          mismatches = [
+              f"{name}={val}"
+              for name, val in [
+                  ("plugin.json", root_v),
+                  (".claude-plugin/plugin.json", claude_v),
+                  (".claude-plugin/marketplace.json", market_v),
+              ]
+              if val != expected
+          ]
+
+          if mismatches:
+              print(
+                  f"ERROR: Manifest version mismatch for tag {tag} (expected {expected}): {', '.join(mismatches)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Verified all manifests match release version {expected}.")
+          PY
+
+      - name: Run unit and structural tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build release archives and checksums
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIST_DIR: ${{ runner.temp }}/dist
+        run: |
+          mkdir -p "$DIST_DIR"
+          git archive --format=tar.gz --prefix="tars-${VERSION}/" -o "${DIST_DIR}/tars-${TAG}.tar.gz" HEAD
+          git archive --format=zip --prefix="tars-${VERSION}/" -o "${DIST_DIR}/tars-${TAG}.zip" HEAD
+          (
+            cd "$DIST_DIR"
+            sha256sum "tars-${TAG}.tar.gz" "tars-${TAG}.zip" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          DRAFT: ${{ inputs.draft || false }}
+          DIST_DIR: ${{ runner.temp }}/dist
+        run: |
+          ASSETS=(
+            "${DIST_DIR}/tars-${TAG}.tar.gz"
+            "${DIST_DIR}/tars-${TAG}.zip"
+            "${DIST_DIR}/SHA256SUMS.txt"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading refreshed assets..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            ARGS=(
+              release create "$TAG"
+              "${ASSETS[@]}"
+              --title "TARS ${TAG}"
+              --generate-notes
+            )
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              ARGS+=(--target "$GITHUB_SHA")
+            fi
+            if [ "$PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            if [ "$DRAFT" = "true" ]; then
+              ARGS+=(--draft)
+            fi
+            gh "${ARGS[@]}"
+          fi
