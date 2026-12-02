@@ -45,6 +45,16 @@
       "query": "/tars-accept",
       "should_trigger": false,
       "reason": "Accepting a task belongs to tars-accept."
+    },
+    {
+      "query": "The model looks good — now add unit tests and documentation",
+      "should_trigger": false,
+      "reason": "Purely additive step with no defect in prior work routes to tars-task Mode C: Extension, not tars-rework."
+    },
+    {
+      "query": "/tars-rework Now add unit tests for the module we just created",
+      "should_trigger": false,
+      "reason": "Even when invoked via /tars-rework, purely additive work reclassifies to tars-task Mode C without incrementing rework_count."
     }
   ]
 }

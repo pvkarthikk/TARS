@@ -37,6 +37,16 @@
       "reason": "Runs under tars-task including self-discovered toolchain capture (source: agent) at completion."
     },
     {
+      "query": "Now write unit tests for the Python model you just created",
+      "should_trigger": true,
+      "reason": "Clean additive follow-up on an active task whose prior work had no defect routes to tars-task Mode C: Extension."
+    },
+    {
+      "query": "/tars-task --extend Add docstrings and usage examples to the module",
+      "should_trigger": true,
+      "reason": "Explicit task extension invocation handled by tars-task Mode C."
+    },
+    {
       "query": "/tars-rework Use dataclasses instead of plain dicts here",
       "should_trigger": false,
       "reason": "Corrective follow-up on an active task belongs to tars-rework, not tars-task."

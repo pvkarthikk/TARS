@@ -20,9 +20,80 @@ DEFAULT_STALE_DAYS = 7
 ACTIVE_THRESHOLD = 0.45
 PROBATION_THRESHOLD = 0.25
 
+DEFAULT_PATTERN_MIN_OCCURRENCES = 2
+DEFAULT_PATTERN_MIN_RATE = 0.50
+DEFAULT_PATTERN_WINDOW = 20
+
 VALID_SOURCES = ("user", "agent")
 VALID_KINDS = ("toolchain", "environment", "validation", "workflow", "preference")
 AGENT_ALLOWED_KINDS = ("toolchain", "environment", "validation", "workflow")
+CANONICAL_EXTENSION_TAGS = (
+    "unit-tests",
+    "integration-tests",
+    "docs",
+    "validation",
+    "error-handling",
+    "types",
+    "refactor",
+    "cli",
+    "logging",
+    "security",
+    "ui",
+)
+_EXTENSION_ALIASES = {
+    "unittest": "unit-tests",
+    "unittests": "unit-tests",
+    "unit-test": "unit-tests",
+    "test": "unit-tests",
+    "tests": "unit-tests",
+    "pytest": "unit-tests",
+    "widget-test": "unit-tests",
+    "widget-tests": "unit-tests",
+    "integration-test": "integration-tests",
+    "e2e": "integration-tests",
+    "e2e-test": "integration-tests",
+    "e2e-tests": "integration-tests",
+    "doc": "docs",
+    "documentation": "docs",
+    "readme": "docs",
+    "docstring": "docs",
+    "docstrings": "docs",
+    "dartdoc": "docs",
+    "validate": "validation",
+    "input-validation": "validation",
+    "schema-validation": "validation",
+    "error": "error-handling",
+    "errors": "error-handling",
+    "exception": "error-handling",
+    "exceptions": "error-handling",
+    "retry": "error-handling",
+    "retries": "error-handling",
+    "type": "types",
+    "typing": "types",
+    "type-hint": "types",
+    "type-hints": "types",
+    "interface": "types",
+    "interfaces": "types",
+    "cleanup": "refactor",
+    "refactoring": "refactor",
+    "flag": "cli",
+    "flags": "cli",
+    "args": "cli",
+    "command-line": "cli",
+    "log": "logging",
+    "logs": "logging",
+    "telemetry": "logging",
+    "metrics": "logging",
+    "auth": "security",
+    "permission": "security",
+    "permissions": "security",
+    "sanitization": "security",
+    "style": "ui",
+    "styling": "ui",
+    "layout": "ui",
+    "a11y": "ui",
+    "accessibility": "ui",
+}
 
 _SCP_RE = re.compile(r"^(?:(?P<user>[^@:/\\]+)@)?(?P<host>[^:/\\]+):(?P<path>.+)$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
@@ -49,6 +120,25 @@ def contains_secret(text: str) -> bool:
 def _slugify(text: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:48].strip("-")
     return slug or "rule"
+
+
+def normalize_extension_tag(tag: str) -> str:
+    """Normalize extension label to canonical kebab-case tag or custom:<slug>."""
+    raw = (tag or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("custom:"):
+        rest = raw.split(":", 1)[1].strip()
+        slug = re.sub(r"[^a-z0-9]+", "-", rest).strip("-")
+        return f"custom:{slug}" if slug else ""
+    slug = re.sub(r"[^a-z0-9]+", "-", raw).strip("-")
+    if not slug:
+        return ""
+    if slug in CANONICAL_EXTENSION_TAGS:
+        return slug
+    if slug in _EXTENSION_ALIASES:
+        return _EXTENSION_ALIASES[slug]
+    return f"custom:{slug}"
 
 
 def _parse_date(value: str | _dt.date | None) -> _dt.date:
@@ -737,6 +827,235 @@ def inspect_scratchpad(
     }
 
 
+def _resolve_tars_root(project_dir: Path, tars_root: str | Path | None) -> Path:
+    if tars_root is not None:
+        return Path(tars_root)
+    if project_dir.parent.name == "projects":
+        return project_dir.parent.parent
+    return Path.home() / ".tars"
+
+
+def _parse_tag_collection(raw: list[str] | str | None) -> list[str]:
+    if raw is None:
+        return []
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in items:
+        val = str(item).strip().lower()
+        if val and val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+    return cleaned
+
+
+def _load_archived_outcomes(tasks_dirs: list[Path]) -> list[dict[str, Any]]:
+    outcomes: list[dict[str, Any]] = []
+    for tasks_dir in tasks_dirs:
+        if not tasks_dir.is_dir():
+            continue
+        for task_dir in sorted(p for p in tasks_dir.iterdir() if p.is_dir()):
+            outcome_md = task_dir / "outcome.md"
+            if not outcome_md.is_file():
+                continue
+            fm, _ = parse_frontmatter(outcome_md.read_text(encoding="utf-8"))
+            if not fm:
+                continue
+            status = str(fm.get("status") or "").strip().lower()
+            task_tags = _parse_tag_collection(fm.get("task_tags", []))
+            raw_exts = fm.get("extensions", [])
+            ext_items = raw_exts.split(",") if isinstance(raw_exts, str) else list(raw_exts or [])
+            seen_ext: set[str] = set()
+            norm_exts: list[str] = []
+            for item in ext_items:
+                tag = normalize_extension_tag(str(item))
+                if tag and tag not in seen_ext:
+                    seen_ext.add(tag)
+                    norm_exts.append(tag)
+            ext_count = int(fm.get("extension_count", len(norm_exts)))
+            rework_count = int(fm.get("rework_count", 0))
+            closed_at = str(fm.get("closed_at") or task_dir.name[:10])
+            outcomes.append(
+                {
+                    "dir": task_dir.name,
+                    "status": status,
+                    "closed_at": closed_at,
+                    "task_tags": task_tags,
+                    "extensions": norm_exts,
+                    "extension_count": ext_count,
+                    "rework_count": rework_count,
+                }
+            )
+    outcomes.sort(key=lambda o: (o["closed_at"], o["dir"]), reverse=True)
+    return outcomes
+
+
+def mine_extension_patterns(
+    project_dir: str | Path,
+    tags: list[str] | str,
+    tars_root: str | Path | None = None,
+    scope: str = "auto",
+    exclude: list[str] | str | None = None,
+    min_occurrences: int = DEFAULT_PATTERN_MIN_OCCURRENCES,
+    min_rate: float = DEFAULT_PATTERN_MIN_RATE,
+    window: int = DEFAULT_PATTERN_WINDOW,
+) -> dict[str, Any]:
+    """Mine recurring extension patterns from archived accepted outcome.md files."""
+    proj_path = Path(project_dir)
+    root_dir = _resolve_tars_root(proj_path, tars_root)
+    query_tags = _parse_tag_collection(tags)
+    query_set = set(query_tags)
+    excluded = {
+        normalize_extension_tag(item)
+        for item in _parse_tag_collection(exclude)
+        if normalize_extension_tag(item)
+    }
+
+    clean_scope = scope.strip().lower()
+    if clean_scope not in ("auto", "project", "global"):
+        raise ValueError(f"Invalid scope {scope!r}; expected auto, project, or global.")
+
+    proj_outcomes = _load_archived_outcomes([proj_path / "tasks"])
+    proj_matches = [
+        o
+        for o in proj_outcomes
+        if o["status"] == "accepted" and query_set and (set(o["task_tags"]) & query_set)
+    ]
+
+    if clean_scope == "project":
+        scope_used = "project"
+        matched = proj_matches
+    elif clean_scope == "auto" and len(proj_matches) >= min_occurrences:
+        scope_used = "project"
+        matched = proj_matches
+    else:
+        projects_root = root_dir / "projects"
+        all_tasks_dirs = (
+            [p / "tasks" for p in sorted(projects_root.iterdir()) if p.is_dir()]
+            if projects_root.is_dir()
+            else []
+        )
+        all_outcomes = _load_archived_outcomes(all_tasks_dirs)
+        scope_used = "global" if clean_scope == "global" or all_outcomes else "project"
+        matched = [
+            o
+            for o in all_outcomes
+            if o["status"] == "accepted" and query_set and (set(o["task_tags"]) & query_set)
+        ]
+
+    matched = matched[: max(0, window)]
+    total = len(matched)
+    suggestions: list[dict[str, Any]] = []
+
+    if total >= min_occurrences and total > 0:
+        positions_by_tag: dict[str, list[int]] = {}
+        for outcome in matched:
+            for pos, tag in enumerate(outcome["extensions"], start=1):
+                if tag in excluded:
+                    continue
+                positions_by_tag.setdefault(tag, []).append(pos)
+
+        for tag, positions in positions_by_tag.items():
+            count = len(positions)
+            rate = count / total
+            if count >= min_occurrences and rate >= min_rate:
+                suggestions.append(
+                    {
+                        "tag": tag,
+                        "count": count,
+                        "total": total,
+                        "rate": round(rate, 2),
+                        "avg_position": round(sum(positions) / count, 2),
+                    }
+                )
+        suggestions.sort(
+            key=lambda s: (-s["rate"], -s["count"], s["avg_position"], s["tag"])
+        )
+
+    return {
+        "scope_used": scope_used,
+        "query_tags": sorted(query_tags),
+        "excluded": sorted(excluded),
+        "matched_tasks": total,
+        "min_occurrences": min_occurrences,
+        "min_rate": min_rate,
+        "suggested_extensions": suggestions,
+    }
+
+
+def compute_metrics(
+    project_dir: str | Path,
+    tars_root: str | Path | None = None,
+    scope: str = "project",
+) -> dict[str, Any]:
+    """Compute quality (rework/first_pass) and extension metrics from archived tasks."""
+    proj_path = Path(project_dir)
+    root_dir = _resolve_tars_root(proj_path, tars_root)
+    clean_scope = scope.strip().lower()
+    if clean_scope not in ("project", "global"):
+        raise ValueError(f"Invalid scope {scope!r}; expected project or global.")
+
+    if clean_scope == "project":
+        tasks_dirs = [proj_path / "tasks"]
+    else:
+        projects_root = root_dir / "projects"
+        tasks_dirs = (
+            [p / "tasks" for p in sorted(projects_root.iterdir()) if p.is_dir()]
+            if projects_root.is_dir()
+            else []
+        )
+
+    outcomes = _load_archived_outcomes(tasks_dirs)
+    accepted_list = [o for o in outcomes if o["status"] == "accepted"]
+    abandoned_count = sum(1 for o in outcomes if o["status"] == "abandoned")
+    blocked_count = sum(1 for o in outcomes if o["status"] == "blocked")
+    accepted_count = len(accepted_list)
+
+    first_pass_count = sum(1 for o in accepted_list if o["rework_count"] == 0)
+    extended_task_count = sum(1 for o in accepted_list if o["extension_count"] > 0)
+
+    ext_counts: dict[str, int] = {}
+    for o in accepted_list:
+        for tag in o["extensions"]:
+            ext_counts[tag] = ext_counts.get(tag, 0) + 1
+
+    top_extensions = [
+        {
+            "tag": tag,
+            "count": count,
+            "rate": round(count / accepted_count, 2) if accepted_count else 0.0,
+        }
+        for tag, count in sorted(ext_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    return {
+        "scope": clean_scope,
+        "total_closed": len(outcomes),
+        "accepted": accepted_count,
+        "abandoned": abandoned_count,
+        "blocked": blocked_count,
+        "first_pass_count": first_pass_count,
+        "first_pass_rate": round(first_pass_count / accepted_count, 2)
+        if accepted_count
+        else 0.0,
+        "avg_rework_count": round(
+            sum(o["rework_count"] for o in accepted_list) / accepted_count, 2
+        )
+        if accepted_count
+        else 0.0,
+        "avg_extension_count": round(
+            sum(o["extension_count"] for o in accepted_list) / accepted_count, 2
+        )
+        if accepted_count
+        else 0.0,
+        "extended_task_count": extended_task_count,
+        "extended_task_rate": round(extended_task_count / accepted_count, 2)
+        if accepted_count
+        else 0.0,
+        "top_extensions": top_extensions,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tars.py",
@@ -790,6 +1109,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--supersedes", default=None, help="Existing rule ID replaced by this rule.")
     p_rec.add_argument("--today", default=None, help="Reference date (YYYY-MM-DD).")
     p_rec.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_pat = sub.add_parser("patterns", help="Mine recurring extension patterns from archived tasks.")
+    p_pat.add_argument("--project-dir", required=True, help="Path to ~/.tars/projects/<id>.")
+    p_pat.add_argument("--tags", required=True, help="Comma-separated incoming task_tags.")
+    p_pat.add_argument("--tars-root", default=None, help="Override ~/.tars root path.")
+    p_pat.add_argument("--scope", default="auto", choices=["auto", "project", "global"])
+    p_pat.add_argument("--exclude", default="", help="Comma-separated extensions to exclude.")
+    p_pat.add_argument("--min-occurrences", type=int, default=DEFAULT_PATTERN_MIN_OCCURRENCES)
+    p_pat.add_argument("--min-rate", type=float, default=DEFAULT_PATTERN_MIN_RATE)
+    p_pat.add_argument("--window", type=int, default=DEFAULT_PATTERN_WINDOW)
+    p_pat.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_met = sub.add_parser("metrics", help="Summarize quality and extension metrics from tasks/.")
+    p_met.add_argument("--project-dir", required=True, help="Path to ~/.tars/projects/<id>.")
+    p_met.add_argument("--tars-root", default=None, help="Override ~/.tars root path.")
+    p_met.add_argument("--scope", default="project", choices=["project", "global"])
+    p_met.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     return parser
 
@@ -880,6 +1216,42 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
         else:
             print(f"{res['id']} ({res['scope']}, {res['source']}, {res['kind']}) -> {res['file']}")
+        return 0
+
+    if args.command == "patterns":
+        res = mine_extension_patterns(
+            project_dir=args.project_dir,
+            tags=args.tags,
+            tars_root=args.tars_root,
+            scope=args.scope,
+            exclude=args.exclude,
+            min_occurrences=args.min_occurrences,
+            min_rate=args.min_rate,
+            window=args.window,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            items = ", ".join(
+                f"{s['tag']}({s['count']}/{s['total']})"
+                for s in res["suggested_extensions"]
+            )
+            print(f"scope={res['scope_used']} matched={res['matched_tasks']} suggestions=[{items}]")
+        return 0
+
+    if args.command == "metrics":
+        res = compute_metrics(
+            project_dir=args.project_dir,
+            tars_root=args.tars_root,
+            scope=args.scope,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"accepted={res['accepted']} first_pass={res['first_pass_rate']:.2f} "
+                f"avg_rework={res['avg_rework_count']:.2f} avg_ext={res['avg_extension_count']:.2f}"
+            )
         return 0
 
     return 1

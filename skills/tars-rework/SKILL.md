@@ -23,6 +23,17 @@ If neither condition holds (for example, an older active task from another sessi
 
 ---
 
+## Step 0: Classify Follow-Up Before Counting
+
+Before incrementing `rework_count` or running blame isolation, classify the message:
+
+1. **`rework`** — Fixes an agent defect, wrong behavior, or misunderstood requirement, or replaces prior output. Proceed with Steps 1–4 (`rework_count += 1`).
+2. **`extension`** — Prior output was right as-is and the user is adding a new incremental layer (e.g., *"now add unit tests"*, *"now write docs"*, even if typed as `/tars-rework`). Hand off to **`tars-task` Mode C** without incrementing `rework_count` or running blame isolation, and note in 1 line: `Tracked as task extension #<N> (not rework; prior work had no defect).` *(If the user explicitly instructs to count it as rework, follow their preference.)*
+3. **`mixed`** — Combines a defect fix with a new additive layer. Increment `rework_count` (+1) and isolate blame strictly on the defect portion, **and** increment `extension_count` (+1), append canonical extension tag(s) to `extensions`, and log under `## Extension Log` for the additive layer.
+4. **`pattern-correction`** — User is correcting or rejecting a wrong/premature proactive pattern suggestion. Capture their intent via `scripts/tars.py record-learning --source user --kind workflow` without incrementing `rework_count` or penalizing code rules.
+
+---
+
 ## Step 1: Load Active Task & Check Staleness
 
 1. Resolve `$PROJECT_DIR` and run stale sweep first:

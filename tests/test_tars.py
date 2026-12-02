@@ -432,6 +432,139 @@ class IndexAndScratchpadTests(unittest.TestCase):
             self.assertIn("active_task_id: null", (proj / "meta.yaml").read_text(encoding="utf-8"))
 
 
+class PatternAndMetricsTests(unittest.TestCase):
+    def _write_outcome(
+        self,
+        proj_dir: Path,
+        slug: str,
+        status: str,
+        closed_at: str,
+        task_tags: list[str],
+        rework_count: int = 0,
+        extensions: list[str] | None = None,
+        extension_count: int | None = None,
+    ) -> Path:
+        exts = extensions or []
+        ext_cnt = len(exts) if extension_count is None else extension_count
+        task_dir = proj_dir / "tasks" / slug
+        task_dir.mkdir(parents=True, exist_ok=True)
+        out = task_dir / "outcome.md"
+        out.write_text(
+            f"---\n"
+            f"status: {status}\n"
+            f"closed_at: {closed_at}\n"
+            f"task_tags: [{', '.join(task_tags)}]\n"
+            f"gate: fast-track\n"
+            f"gate_triggers: []\n"
+            f"first_pass: {'true' if status == 'accepted' and rework_count == 0 else 'false'}\n"
+            f"rework_count: {rework_count}\n"
+            f"extension_count: {ext_cnt}\n"
+            f"extensions: [{', '.join(exts)}]\n"
+            f"---\n"
+            f"# Outcome: {slug}\n",
+            encoding="utf-8",
+        )
+        return out
+
+    def test_normalize_extension_tag(self) -> None:
+        self.assertEqual(tars.normalize_extension_tag("unit-tests"), "unit-tests")
+        self.assertEqual(tars.normalize_extension_tag("unittest"), "unit-tests")
+        self.assertEqual(tars.normalize_extension_tag("PyTest"), "unit-tests")
+        self.assertEqual(tars.normalize_extension_tag("documentation"), "docs")
+        self.assertEqual(tars.normalize_extension_tag("bench suite"), "custom:bench-suite")
+        self.assertEqual(tars.normalize_extension_tag("custom:My Check"), "custom:my-check")
+
+    def test_mine_extension_patterns_ranking_exclude_and_status_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tars_root = Path(tmp) / ".tars"
+            proj = tars_root / "projects" / "demo_111111"
+            self._write_outcome(
+                proj, "2026-11-20_a", "accepted", "2026-11-20", ["python", "module"], 0, ["unittest", "documentation"]
+            )
+            self._write_outcome(
+                proj, "2026-11-22_b", "accepted", "2026-11-22", ["python", "module"], 0, ["unit-tests", "docs"]
+            )
+            # Abandoned tasks must not pollute pattern mining
+            self._write_outcome(
+                proj, "2026-11-24_c", "abandoned", "2026-11-24", ["python", "module"], 1, ["security", "security"]
+            )
+            # Unrelated tags must not match
+            self._write_outcome(
+                proj, "2026-11-25_d", "accepted", "2026-11-25", ["flutter", "ui"], 0, ["cli"]
+            )
+
+            res = tars.mine_extension_patterns(
+                proj, tags="python,module", tars_root=tars_root, scope="auto", min_occurrences=2, min_rate=0.50
+            )
+            self.assertEqual(res["scope_used"], "project")
+            self.assertEqual(res["matched_tasks"], 2)
+            # Sequence order preserved: unit-tests (avg_position 1.0) before docs (avg_position 2.0)
+            self.assertEqual(
+                [s["tag"] for s in res["suggested_extensions"]], ["unit-tests", "docs"]
+            )
+            self.assertEqual(res["suggested_extensions"][0]["avg_position"], 1.0)
+            self.assertEqual(res["suggested_extensions"][1]["avg_position"], 2.0)
+
+            excl = tars.mine_extension_patterns(
+                proj, tags="python", tars_root=tars_root, exclude="unit-tests"
+            )
+            self.assertEqual([s["tag"] for s in excl["suggested_extensions"]], ["docs"])
+
+    def test_mine_extension_patterns_auto_fallback_and_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tars_root = Path(tmp) / ".tars"
+            proj_old = tars_root / "projects" / "old_aaaaaa"
+            proj_new = tars_root / "projects" / "new_bbbbbb"
+            proj_new.mkdir(parents=True)
+
+            # Old tasks (with "cli") vs recent 2 tasks (with "unit-tests")
+            self._write_outcome(
+                proj_old, "2026-10-01_old1", "accepted", "2026-10-01", ["python"], 0, ["cli"]
+            )
+            self._write_outcome(
+                proj_old, "2026-10-02_old2", "accepted", "2026-10-02", ["python"], 0, ["cli"]
+            )
+            self._write_outcome(
+                proj_old, "2026-11-20_recent1", "accepted", "2026-11-20", ["python"], 0, ["unit-tests"]
+            )
+            self._write_outcome(
+                proj_new, "2026-11-25_recent2", "accepted", "2026-11-25", ["python"], 0, ["unit-tests"]
+            )
+
+            # proj_new only has 1 matching task -> scope="auto" falls back to global; window=2 keeps only Nov tasks
+            res = tars.mine_extension_patterns(
+                proj_new, tags="python", tars_root=tars_root, scope="auto", min_occurrences=2, min_rate=0.50, window=2
+            )
+            self.assertEqual(res["scope_used"], "global")
+            self.assertEqual(res["matched_tasks"], 2)
+            self.assertEqual([s["tag"] for s in res["suggested_extensions"]], ["unit-tests"])
+
+    def test_compute_metrics_separates_rework_from_extensions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tars_root = Path(tmp) / ".tars"
+            proj = tars_root / "projects" / "demo_111111"
+            self._write_outcome(
+                proj, "2026-11-20_a", "accepted", "2026-11-20", ["python"], rework_count=0, extensions=["unit-tests", "docs"]
+            )
+            self._write_outcome(
+                proj, "2026-11-21_b", "accepted", "2026-11-21", ["python"], rework_count=0, extensions=["unit-tests"]
+            )
+            self._write_outcome(
+                proj, "2026-11-22_c", "abandoned", "2026-11-22", ["python"], rework_count=2, extensions=[]
+            )
+
+            m = tars.compute_metrics(proj, tars_root=tars_root, scope="project")
+            self.assertEqual(m["total_closed"], 3)
+            self.assertEqual(m["accepted"], 2)
+            self.assertEqual(m["abandoned"], 1)
+            self.assertEqual(m["first_pass_count"], 2)
+            self.assertEqual(m["first_pass_rate"], 1.0)
+            self.assertEqual(m["avg_rework_count"], 0.0)
+            self.assertEqual(m["avg_extension_count"], 1.5)
+            self.assertEqual(m["extended_task_rate"], 1.0)
+            self.assertEqual(m["top_extensions"][0], {"tag": "unit-tests", "count": 2, "rate": 1.0})
+
+
 class CliTests(unittest.TestCase):
     def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -510,6 +643,31 @@ class CliTests(unittest.TestCase):
             )
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("ERROR:", bad.stderr)
+
+    def test_cli_patterns_and_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tars_root = Path(tmp) / ".tars"
+            proj = tars_root / "projects" / "demo_111111"
+            for idx, dt in enumerate(("2026-11-20", "2026-11-21"), start=1):
+                tdir = proj / "tasks" / f"{dt}_task{idx}"
+                tdir.mkdir(parents=True)
+                (tdir / "outcome.md").write_text(
+                    f"---\nstatus: accepted\nclosed_at: {dt}\ntask_tags: [python, module]\nfirst_pass: true\nrework_count: 0\nextension_count: 2\nextensions: [unit-tests, docs]\n---\n# T{idx}\n",
+                    encoding="utf-8",
+                )
+
+            pat_proc = self._run_cli(
+                "patterns", "--project-dir", str(proj), "--tags", "python", "--tars-root", str(tars_root), "--json"
+            )
+            pat_data = json.loads(pat_proc.stdout)
+            self.assertEqual([s["tag"] for s in pat_data["suggested_extensions"]], ["unit-tests", "docs"])
+
+            met_proc = self._run_cli(
+                "metrics", "--project-dir", str(proj), "--tars-root", str(tars_root), "--json"
+            )
+            met_data = json.loads(met_proc.stdout)
+            self.assertEqual(met_data["first_pass_rate"], 1.0)
+            self.assertEqual(met_data["avg_extension_count"], 2.0)
 
 
 class PluginStructuralInvariantTests(unittest.TestCase):

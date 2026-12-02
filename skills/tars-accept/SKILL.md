@@ -46,16 +46,19 @@ Explicitly close a scratchpad task (`accepted`, `abandoned`, or `blocked`), writ
 
 ## Step 3: Write `outcome.md`
 
-Gather commit/diff metadata (`git rev-parse HEAD`, `git diff --stat <base_commit>..HEAD`, `git status --short`), compute `first_pass = (status == "accepted" and rework_count == 0)`, copy `gate`, `gate_triggers`, and `validation` from `task.md`, and write `$PROJECT_DIR/scratchpad/<task-id>/outcome.md`:
+Gather commit/diff metadata (`git rev-parse HEAD`, `git diff --stat <base_commit>..HEAD`, `git status --short`), compute `first_pass = (status == "accepted" and rework_count == 0)` (explicitly independent of `extension_count`), copy `task_tags`, `gate`, `gate_triggers`, `extension_count`, `extensions`, and `validation` from `task.md`, and write `$PROJECT_DIR/scratchpad/<task-id>/outcome.md`:
 
 ```markdown
 ---
 status: accepted        # accepted | abandoned | blocked
 closed_at: 2026-11-26
+task_tags: []           # e.g. [python, module]
 gate: fast-track        # fast-track | gated
 gate_triggers: []
 first_pass: true
 rework_count: 0
+extension_count: 0
+extensions: []          # canonical tags, e.g. [unit-tests, docs]
 validation:
   format: passed
   lint: passed
